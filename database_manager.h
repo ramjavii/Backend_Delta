@@ -17,8 +17,8 @@ private:
 
     QSqlDatabase m_db;
 
-
     void createProblemAttemptsTable();
+    void createForumTables();
 
     // Prevent copies
     database_manager(const database_manager &) = delete;

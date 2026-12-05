@@ -1,46 +1,72 @@
 #include "response_utils.h"
+
+#include <QtGlobal>
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
 #include <QHttpHeaders>
+#endif
 
-// Definición de la función para QString
-QHttpServerResponse createCorsResponse(const QString &content, QHttpServerResponse::StatusCode status) {
-    QHttpServerResponse response(content, status);
+void addResponseHeader(QHttpServerResponse &response, const QByteArray &name, const QByteArray &value)
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    QHttpHeaders headers = response.headers();
+    headers.replaceOrAppend(QAnyStringView(name), QAnyStringView(value));
+    response.setHeaders(std::move(headers));
+#else
+    response.setHeader(name, value);
+#endif
+}
 
-    QHttpHeaders headers;
-    headers.append("Access-Control-Allow-Origin", "*");
-    headers.append("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-    headers.append("Access-Control-Allow-Headers", "Content-Type, Authorization");
-    headers.append("Access-Control-Max-Age", "86400");
+void addCorsHeaders(QHttpServerResponse &response)
+{
+    addResponseHeader(response, "Access-Control-Allow-Origin", "*");
+    addResponseHeader(response, "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    addResponseHeader(response, "Access-Control-Allow-Headers", "Content-Type, Authorization");
+    addResponseHeader(response, "Access-Control-Max-Age", "86400");
+}
 
-    response.setHeaders(headers);
+namespace {
+bool isError(QHttpServerResponse::StatusCode status)
+{
+    return static_cast<int>(status) >= 400;
+}
+} // namespace
+
+QHttpServerResponse createErrorResponse(const QString &message, QHttpServerResponse::StatusCode status)
+{
+    QJsonObject body;
+    body["error"] = message;
+    body["message"] = message;
+    body["success"] = false;
+    QHttpServerResponse response(body, status);
+    addCorsHeaders(response);
     return response;
 }
 
-// Definición de la función para QJsonObject
-QHttpServerResponse createCorsResponse(const QJsonObject &content, QHttpServerResponse::StatusCode status) {
+QHttpServerResponse createCorsResponse(const QString &content, QHttpServerResponse::StatusCode status)
+{
+    if (isError(status))
+        return createErrorResponse(content, status);
+
     QHttpServerResponse response(content, status);
-
-    QHttpHeaders headers;
-    headers.append("Access-Control-Allow-Origin", "*");
-    headers.append("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-    headers.append("Access-Control-Allow-Headers", "Content-Type, Authorization");
-    headers.append("Access-Control-Max-Age", "86400");
-
-    response.setHeaders(headers);
+    addCorsHeaders(response);
     return response;
 }
 
-// Definición de la función para QJsonArray
-QHttpServerResponse createCorsResponse(const QJsonArray &content,
-                                       QHttpServerResponse::StatusCode status)
+QHttpServerResponse createCorsResponse(const QJsonObject &content, QHttpServerResponse::StatusCode status)
+{
+    QJsonObject body = content;
+    // Error objects that only carry "message" also get an "error" key for the frontend.
+    if (isError(status) && !body.contains("error") && body.contains("message"))
+        body["error"] = body.value("message");
+
+    QHttpServerResponse response(body, status);
+    addCorsHeaders(response);
+    return response;
+}
+
+QHttpServerResponse createCorsResponse(const QJsonArray &content, QHttpServerResponse::StatusCode status)
 {
     QHttpServerResponse response(content, status);
-
-    QHttpHeaders headers;
-    headers.append("Access-Control-Allow-Origin", "*");
-    headers.append("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-    headers.append("Access-Control-Allow-Headers", "Content-Type, Authorization");
-    headers.append("Access-Control-Max-Age", "86400");
-
-    response.setHeaders(headers);
+    addCorsHeaders(response);
     return response;
 }

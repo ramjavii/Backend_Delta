@@ -12,6 +12,12 @@ void ExamsRoutes::setupRoutes(QHttpServer* server) {
                   });
 
     // POST /documents/uploadExams
+    server->route("/documents/stats", QHttpServerRequest::Method::Options, [](const QHttpServerRequest &) {
+        return createCorsResponse("", QHttpServerResponse::StatusCode::Ok);
+    });
+    server->route("/documents/stats", QHttpServerRequest::Method::Get,
+                  [](const QHttpServerRequest &req) { return ExamsRoutes::getStats(req); });
+
     server->route("/documents/uploadExams", QHttpServerRequest::Method::Options, [](const QHttpServerRequest &req) {
         Q_UNUSED(req)
         return createCorsResponse("", QHttpServerResponse::StatusCode::Ok);
@@ -66,7 +72,8 @@ QHttpServerResponse ExamsRoutes::getExams(const QHttpServerRequest &request) {
 
     QSqlDatabase db = QSqlDatabase::database();
     QSqlQuery q(db);
-    if (!q.prepare("SELECT * FROM documents ORDER BY uploadedat DESC")) {
+    if (!q.prepare("SELECT d.*, u.username AS uploaderName FROM documents d "
+                   "LEFT JOIN users u ON u.id = d.uploadedby ORDER BY d.uploadedat DESC")) {
         qDebug() << "Prepare error:" << q.lastError().text();
         return createCorsResponse("Database query preparation failed", QHttpServerResponse::StatusCode::InternalServerError);
     }
@@ -103,7 +110,8 @@ QHttpServerResponse ExamsRoutes::getExams(const QHttpServerRequest &request) {
 
         // Información de creador
         documentJson["createdBy"] = q.value("uploadedby").toInt();
-        documentJson["createdByName"] = "Unknown"; // Se puede obtener de JWT o tabla usuarios
+        documentJson["createdByName"] = q.value("uploaderName").isNull() ? QStringLiteral("Unknown")
+                                                                          : q.value("uploaderName").toString();
 
         // Fechas
         documentJson["createdAt"] = q.value("uploadedat").toDateTime().toString(Qt::ISODate);
@@ -121,8 +129,7 @@ QHttpServerResponse ExamsRoutes::getExams(const QHttpServerRequest &request) {
         documentsArr.append(documentJson);
     }
 
-    QJsonDocument responseJson(documentsArr);
-    return createCorsResponse(responseJson.toJson(), QHttpServerResponse::StatusCode::Ok);
+    return createCorsResponse(documentsArr, QHttpServerResponse::StatusCode::Ok);
 }
 
 QHttpServerResponse ExamsRoutes::getExam(const QHttpServerRequest &request, const QString &id) {
@@ -232,8 +239,7 @@ QHttpServerResponse ExamsRoutes::getExam(const QHttpServerRequest &request, cons
     updateQuery.addBindValue(documentId);
     updateQuery.exec(); // No fallar si esto no funciona
 
-    QJsonDocument responseJson(documentJson);
-    return createCorsResponse(responseJson.toJson(), QHttpServerResponse::StatusCode::Ok);
+    return createCorsResponse(documentJson, QHttpServerResponse::StatusCode::Ok);
 }
 
 QHttpServerResponse ExamsRoutes::uploadExam(const QHttpServerRequest &request) {
@@ -358,11 +364,10 @@ QHttpServerResponse ExamsRoutes::uploadExam(const QHttpServerRequest &request) {
     }
 
     // Get user ID from JWT token
-    int createdBy = authorize["user_id"].toInt();
+    int createdBy = authorize["userId"].toInt();
     QString createdByName = authorize["username"].toString();
 
     // Generate unique ID
-    int documentId = QDateTime::currentMSecsSinceEpoch() % 1000000; // Simple ID generation
 
     // Get current timestamp
     QDateTime now = QDateTime::currentDateTime();
@@ -372,13 +377,12 @@ QHttpServerResponse ExamsRoutes::uploadExam(const QHttpServerRequest &request) {
     QSqlDatabase db = QSqlDatabase::database();
     QSqlQuery q(db);
 
-    q.prepare("INSERT INTO documents (id, title, description, subject, category, difficulty, "
+    q.prepare("INSERT INTO documents (title, description, subject, category, difficulty, "
               "topics, tags, prerequisites, filename, filesize, filedata, pagecount, ispublic, "
               "isactive, uploadedby, uploadedat, updatedat, totaldownloads, totalviews, "
               "averagerating, ratingcount, filehash) "
-              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
 
-    q.addBindValue(documentId);
     q.addBindValue(title);
     q.addBindValue(description);
     q.addBindValue(subject);
@@ -404,9 +408,14 @@ QHttpServerResponse ExamsRoutes::uploadExam(const QHttpServerRequest &request) {
 
     if (!q.exec()) {
         qDebug() << "Insert error:" << q.lastError().text();
+        if (q.lastError().text().contains("UNIQUE constraint failed")) {
+            return createCorsResponse("This file has already been uploaded",
+                                      QHttpServerResponse::StatusCode::Conflict);
+        }
         return createCorsResponse("Failed to save document",
                                   QHttpServerResponse::StatusCode::InternalServerError);
     }
+    const int documentId = q.lastInsertId().toInt();
 
     // Create response object matching the expected format
     QJsonObject responseJson;
@@ -514,19 +523,13 @@ QHttpServerResponse ExamsRoutes::viewExam(const QHttpServerRequest &request, con
 
     // Create response with PDF content
     QHttpServerResponse response("application/pdf", pdfData);
-    QHttpHeaders headers;
-
     // Set headers for PDF viewing
-    headers.append("Content-Disposition", QString("inline; filename=\"%1\"").arg(originalFileName));
-    headers.append("Content-Length", QString::number(pdfData.size()));
-    headers.append("Cache-Control", "public, max-age=3600"); // Cache for 1 hour
-
-    // Add CORS headers
-    headers.append("Access-Control-Allow-Origin", "*");
-    headers.append("Access-Control-Allow-Methods", "GET, OPTIONS");
-    headers.append("Access-Control-Allow-Headers", "Content-Type, Authorization");
-
-    response.setHeaders(headers);
+    QString safeName = originalFileName;
+    safeName.remove('"').remove('\r').remove('\n');
+    addResponseHeader(response, "Content-Disposition",
+                      QString("inline; filename=\"%1\"").arg(safeName).toUtf8());
+    addResponseHeader(response, "Cache-Control", "public, max-age=3600");
+    addCorsHeaders(response);
 
     // Update view count
     QSqlQuery updateQuery(db);
@@ -575,4 +578,75 @@ int ExamsRoutes::estimatePDFPageCount(const QByteArray &pdfData) {
     QString pdfString = QString::fromLatin1(pdfData);
     int pageCount = pdfString.count("/Page");
     return pageCount > 0 ? pageCount : 1; // At least 1 page
+}
+
+QHttpServerResponse ExamsRoutes::getStats(const QHttpServerRequest &request)
+{
+    if (jwt_helper::authenticate(request).isEmpty())
+        return createCorsResponse("Invalid or expired token", QHttpServerResponse::StatusCode::Unauthorized);
+
+    QSqlDatabase db = QSqlDatabase::database();
+    QSqlQuery q(db);
+    if (!q.exec("SELECT COUNT(*), COALESCE(SUM(totalviews), 0), COALESCE(SUM(totaldownloads), 0), "
+                "COALESCE(AVG(NULLIF(averagerating, 0)), 0) FROM documents")) {
+        qDebug() << "Document stats error:" << q.lastError().text();
+        return createCorsResponse("Database error", QHttpServerResponse::StatusCode::InternalServerError);
+    }
+    q.next();
+
+    QJsonObject stats;
+    stats["totalDocuments"] = q.value(0).toInt();
+    stats["totalViews"] = q.value(1).toInt();
+    stats["totalDownloads"] = q.value(2).toInt();
+    stats["averageRating"] = qRound(q.value(3).toDouble() * 10) / 10.0;
+    stats["recentViews"] = QJsonArray();
+
+    QJsonArray categories;
+    QSqlQuery cat(db);
+    if (cat.exec("SELECT COALESCE(category, 'other'), COUNT(*), COALESCE(SUM(totalviews), 0), "
+                 "COALESCE(SUM(totaldownloads), 0) FROM documents GROUP BY 1 ORDER BY 2 DESC")) {
+        while (cat.next()) {
+            QJsonObject c;
+            c["category"] = cat.value(0).toString();
+            c["documentsCount"] = cat.value(1).toInt();
+            c["totalViews"] = cat.value(2).toInt();
+            c["totalDownloads"] = cat.value(3).toInt();
+            categories.append(c);
+        }
+    }
+    stats["categoryBreakdown"] = categories;
+
+    QJsonArray subjects;
+    QSqlQuery sub(db);
+    if (sub.exec("SELECT COALESCE(NULLIF(subject, ''), 'General'), COUNT(*), "
+                 "COALESCE(AVG(NULLIF(averagerating, 0)), 0), COALESCE(SUM(totalviews), 0) "
+                 "FROM documents GROUP BY 1 ORDER BY 2 DESC")) {
+        while (sub.next()) {
+            QJsonObject s;
+            s["subject"] = sub.value(0).toString();
+            s["documentsCount"] = sub.value(1).toInt();
+            s["averageRating"] = qRound(sub.value(2).toDouble() * 10) / 10.0;
+            s["totalViews"] = sub.value(3).toInt();
+            subjects.append(s);
+        }
+    }
+    stats["subjectBreakdown"] = subjects;
+
+    QJsonArray top;
+    QSqlQuery t(db);
+    if (t.exec("SELECT id, title, totalviews, totaldownloads, averagerating FROM documents "
+               "ORDER BY totalviews DESC, totaldownloads DESC LIMIT 5")) {
+        while (t.next()) {
+            QJsonObject d;
+            d["id"] = t.value(0).toInt();
+            d["title"] = t.value(1).toString();
+            d["views"] = t.value(2).toInt();
+            d["downloads"] = t.value(3).toInt();
+            d["rating"] = t.value(4).toDouble();
+            top.append(d);
+        }
+    }
+    stats["topDocuments"] = top;
+
+    return createCorsResponse(stats, QHttpServerResponse::StatusCode::Ok);
 }

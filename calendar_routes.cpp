@@ -47,25 +47,9 @@ QHttpServerResponse CalendarRoutes::getEvents(const QHttpServerRequest &request,
                                               const QString &start,
                                               const QString &end)
 {
-    QString authHeader = request.value("Authorization");
-    if (authHeader.isEmpty()) {
-        authHeader = request.value("authorization");
-    }
-    QString token;
-    if (authHeader.startsWith("Bearer ")) {
-        token = authHeader.mid(7);
-    } else {
-        token = request.value("token");
-    }
-    if (token.isEmpty()) {
-        return createCorsResponse("Token required", QHttpServerResponse::StatusCode::BadRequest);
-    }
-    QJsonObject authorize = jwt_helper::validateJWT(token);
-    qDebug() << "authorization:" << authorize;
-
-    if (authorize.value("role") == "Student") {
-        return createCorsResponse("Only Teachers can add events",
-                                  QHttpServerResponse::StatusCode::InternalServerError);
+    const QJsonObject authorize = jwt_helper::authenticate(request);
+    if (authorize.isEmpty()) {
+        return createCorsResponse("Invalid or expired token", QHttpServerResponse::StatusCode::Unauthorized);
     }
 
     // Parse and validate date parameters
@@ -128,27 +112,18 @@ QHttpServerResponse CalendarRoutes::getEvents(const QHttpServerRequest &request,
         eventsArr.append(eventJson);
     }
 
-    QJsonDocument responseJson(eventsArr);
-    return createCorsResponse(responseJson.toJson(), QHttpServerResponse::StatusCode::Ok);
+    return createCorsResponse(eventsArr, QHttpServerResponse::StatusCode::Ok);
 }
 
 QHttpServerResponse CalendarRoutes::createEvent(const QHttpServerRequest &request)
 {
-    QString authHeader = request.value("Authorization");
-    if (authHeader.isEmpty()) {
-        authHeader = request.value("authorization");
+    const QJsonObject authorize = jwt_helper::authenticate(request);
+    if (authorize.isEmpty()) {
+        return createCorsResponse("Invalid or expired token", QHttpServerResponse::StatusCode::Unauthorized);
     }
-    QString token;
-    if (authHeader.startsWith("Bearer ")) {
-        token = authHeader.mid(7);
-    } else {
-        token = request.value("token");
+    if (!jwt_helper::isStaff(authorize)) {
+        return createCorsResponse("Only teachers can manage events", QHttpServerResponse::StatusCode::Forbidden);
     }
-    if (token.isEmpty()) {
-        return createCorsResponse("Token requestuired", QHttpServerResponse::StatusCode::BadRequest);
-    }
-    QJsonObject authorize = jwt_helper::validateJWT(token);
-    qDebug() << "authorization:" << authorize;
 
     // Parse and validate input
     auto json = QJsonDocument::fromJson(request.body()).object();
@@ -176,7 +151,7 @@ QHttpServerResponse CalendarRoutes::createEvent(const QHttpServerRequest &reques
     QSqlDatabase db = QSqlDatabase::database();
     QSqlQuery q(db);
     q.prepare("INSERT INTO calendar (title, description, eventType, startTime, endTime, attendees, "
-              "priority, color) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+              "priority, color, createdBy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
     q.addBindValue(title);
     q.addBindValue(description);
     q.addBindValue(eventType);
@@ -185,6 +160,7 @@ QHttpServerResponse CalendarRoutes::createEvent(const QHttpServerRequest &reques
     q.addBindValue(attendees);
     q.addBindValue(priority);
     q.addBindValue(color);
+    q.addBindValue(authorize.value("userId").toInt());
 
     if (!q.exec()) {
         qDebug() << "Insert error:" << q.lastError().text();
@@ -217,21 +193,13 @@ QHttpServerResponse CalendarRoutes::createEvent(const QHttpServerRequest &reques
 
 QHttpServerResponse CalendarRoutes::updateEvent(const QHttpServerRequest &request, const QString &Id)
 {
-    QString authHeader = request.value("Authorization");
-    if (authHeader.isEmpty()) {
-        authHeader = request.value("authorization");
+    const QJsonObject authorize = jwt_helper::authenticate(request);
+    if (authorize.isEmpty()) {
+        return createCorsResponse("Invalid or expired token", QHttpServerResponse::StatusCode::Unauthorized);
     }
-    QString token;
-    if (authHeader.startsWith("Bearer ")) {
-        token = authHeader.mid(7);
-    } else {
-        token = request.value("token");
+    if (!jwt_helper::isStaff(authorize)) {
+        return createCorsResponse("Only teachers can manage events", QHttpServerResponse::StatusCode::Forbidden);
     }
-    if (token.isEmpty()) {
-        return createCorsResponse("Token required", QHttpServerResponse::StatusCode::BadRequest);
-    }
-    QJsonObject authorize = jwt_helper::validateJWT(token);
-    qDebug() << "authorization:" << authorize;
 
     // Parse and validate input
     auto json = QJsonDocument::fromJson(request.body()).object();
@@ -345,21 +313,13 @@ QHttpServerResponse CalendarRoutes::updateEvent(const QHttpServerRequest &reques
 
 QHttpServerResponse CalendarRoutes::deleteEvent(const QHttpServerRequest &request, const QString &Id)
 {
-    QString authHeader = request.value("Authorization");
-    if (authHeader.isEmpty()) {
-        authHeader = request.value("authorization");
+    const QJsonObject authorize = jwt_helper::authenticate(request);
+    if (authorize.isEmpty()) {
+        return createCorsResponse("Invalid or expired token", QHttpServerResponse::StatusCode::Unauthorized);
     }
-    QString token;
-    if (authHeader.startsWith("Bearer ")) {
-        token = authHeader.mid(7);
-    } else {
-        token = request.value("token");
+    if (!jwt_helper::isStaff(authorize)) {
+        return createCorsResponse("Only teachers can manage events", QHttpServerResponse::StatusCode::Forbidden);
     }
-    if (token.isEmpty()) {
-        return createCorsResponse("Token required", QHttpServerResponse::StatusCode::BadRequest);
-    }
-    QJsonObject authorize = jwt_helper::validateJWT(token);
-    qDebug() << "authorization:" << authorize;
 
     QSqlDatabase db = QSqlDatabase::database();
     QSqlQuery deleteQuery(db);

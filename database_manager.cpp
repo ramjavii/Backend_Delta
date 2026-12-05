@@ -14,7 +14,9 @@ QSqlDatabase &database_manager::database()
 database_manager::database_manager()
 {
     m_db = QSqlDatabase::addDatabase("QSQLITE");
-    m_db.setDatabaseName("delta.db");
+    // DELTA_DB_PATH lets deployments keep the database outside the working directory
+    const QString dbPath = qEnvironmentVariable("DELTA_DB_PATH", QStringLiteral("delta.db"));
+    m_db.setDatabaseName(dbPath);
 
     if (!m_db.open()) {
         qDebug() << "Failed to open database:" << m_db.lastError().text();
@@ -23,13 +25,15 @@ database_manager::database_manager()
     }
 
     QSqlQuery query(m_db);
+    query.exec("PRAGMA foreign_keys = ON");
 
     // Create users table
     query.exec("CREATE TABLE IF NOT EXISTS users ("
                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
                "username TEXT UNIQUE, "
                "email TEXT UNIQUE, "
-               "password TEXT, "
+               "password TEXT NOT NULL, "
+               "salt TEXT NOT NULL,"
                "role TEXT DEFAULT 'student', "
                "coinBalance INTEGER DEFAULT 0, "
                "xpPoints INTEGER DEFAULT 0, "
@@ -110,7 +114,6 @@ database_manager::database_manager()
     }
 
     // Drop and recreate documents table
-    query.exec("DROP TABLE IF EXISTS documents");
     query.exec("CREATE TABLE IF NOT EXISTS documents ("
                "id INTEGER PRIMARY KEY AUTOINCREMENT,"
                "title TEXT NOT NULL,"
@@ -139,6 +142,88 @@ database_manager::database_manager()
 
     // Create problem_attempts table
     createProblemAttemptsTable();
+
+    // Forum tables (+ default categories)
+    createForumTables();
+}
+
+void database_manager::createForumTables()
+{
+    QSqlQuery query(m_db);
+
+    const char *statements[] = {
+        "CREATE TABLE IF NOT EXISTS forum_categories ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "name TEXT NOT NULL UNIQUE,"
+        "description TEXT DEFAULT '',"
+        "color TEXT DEFAULT '#f97316',"
+        "icon TEXT DEFAULT '',"
+        "sortOrder INTEGER DEFAULT 0)",
+
+        "CREATE TABLE IF NOT EXISTS forum_posts ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "authorId INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+        "categoryId INTEGER NOT NULL REFERENCES forum_categories(id),"
+        "title TEXT NOT NULL,"
+        "content TEXT NOT NULL,"
+        "tags TEXT DEFAULT '',"
+        "views INTEGER DEFAULT 0,"
+        "isSticky INTEGER DEFAULT 0,"
+        "isLocked INTEGER DEFAULT 0,"
+        "acceptedAnswerId INTEGER,"
+        "lastActivityAt DATETIME DEFAULT CURRENT_TIMESTAMP,"
+        "createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,"
+        "updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP)",
+
+        "CREATE TABLE IF NOT EXISTS forum_comments ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "postId INTEGER NOT NULL REFERENCES forum_posts(id) ON DELETE CASCADE,"
+        "authorId INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+        "parentCommentId INTEGER REFERENCES forum_comments(id) ON DELETE CASCADE,"
+        "content TEXT NOT NULL,"
+        "createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,"
+        "updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP)",
+
+        "CREATE TABLE IF NOT EXISTS forum_votes ("
+        "postId INTEGER NOT NULL REFERENCES forum_posts(id) ON DELETE CASCADE,"
+        "userId INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+        "vote INTEGER NOT NULL CHECK (vote IN (-1, 1)),"
+        "PRIMARY KEY (postId, userId))",
+
+        "CREATE INDEX IF NOT EXISTS idx_forum_posts_category ON forum_posts(categoryId)",
+        "CREATE INDEX IF NOT EXISTS idx_forum_posts_activity ON forum_posts(lastActivityAt)",
+        "CREATE INDEX IF NOT EXISTS idx_forum_comments_post ON forum_comments(postId)",
+    };
+    for (const char *sql : statements) {
+        if (!query.exec(QString::fromLatin1(sql)))
+            qDebug() << "Forum schema error:" << query.lastError().text();
+    }
+
+    // Seed default categories once
+    query.exec("SELECT COUNT(*) FROM forum_categories");
+    if (query.next() && query.value(0).toInt() == 0) {
+        struct Category { const char *name, *description, *color, *icon; };
+        const Category defaults[] = {
+            {"General", "Anything about studying, the platform or math in general", "#f97316", "\U0001F4AC"},
+            {"Algebra", "Equations, functions, polynomials and more", "#3b82f6", "\U0001F4D0"},
+            {"Calculus", "Limits, derivatives, integrals and series", "#a855f7", "\u222B"},
+            {"Geometry", "Shapes, proofs, trigonometry", "#22c55e", "\U0001F4CF"},
+            {"Statistics", "Probability, distributions and data", "#eab308", "\U0001F4CA"},
+            {"Exam prep", "Tips, resources and study groups for upcoming exams", "#ef4444", "\U0001F4DD"},
+        };
+        int order = 0;
+        for (const auto &c : defaults) {
+            QSqlQuery insert(m_db);
+            insert.prepare("INSERT INTO forum_categories (name, description, color, icon, sortOrder) VALUES (?, ?, ?, ?, ?)");
+            insert.addBindValue(QString::fromUtf8(c.name));
+            insert.addBindValue(QString::fromUtf8(c.description));
+            insert.addBindValue(QString::fromUtf8(c.color));
+            insert.addBindValue(QString::fromUtf8(c.icon));
+            insert.addBindValue(order++);
+            if (!insert.exec())
+                qDebug() << "Failed to seed forum category:" << insert.lastError().text();
+        }
+    }
 }
 
 void database_manager::createProblemAttemptsTable()

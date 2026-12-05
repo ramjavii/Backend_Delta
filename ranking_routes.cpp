@@ -1,30 +1,36 @@
 #include "ranking_routes.h"
-#include "response_utils.h"
-#include "jwt_helper.h"
-#include <QSqlDatabase>
-#include <QSqlQuery>
-#include <QSqlError>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QJsonArray>
 #include <QDateTime>
 #include <QDebug>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSqlDatabase>
+#include <QSqlError>
+#include <QSqlQuery>
 #include <QUrlQuery>
+#include "jwt_helper.h"
+#include "response_utils.h"
 
-void RankingRoutes::setupRoutes(QHttpServer* server) {
+void RankingRoutes::setupRoutes(QHttpServer *server)
+{
     // CORS preflight OPTIONS
-    server->route("/leaderboard", QHttpServerRequest::Method::Options, [](const QHttpServerRequest &req) {
-        Q_UNUSED(req)
-        return createCorsResponse("", QHttpServerResponse::StatusCode::Ok);
-    });
+    server->route("/leaderboard",
+                  QHttpServerRequest::Method::Options,
+                  [](const QHttpServerRequest &req) {
+                      Q_UNUSED(req)
+                      return createCorsResponse("", QHttpServerResponse::StatusCode::Ok);
+                  });
+
 
     // GET /leaderboard
-    server->route("/leaderboard", QHttpServerRequest::Method::Get, [](const QHttpServerRequest &req) {
-        return RankingRoutes::getLeaderboard(req);
-    });
+    server->route("/leaderboard",
+         QHttpServerRequest::Method::Get, [](const QHttpServerRequest &req) {
+                return RankingRoutes::getLeaderboard(req);
+            });
 }
 
-QHttpServerResponse RankingRoutes::getLeaderboard(const QHttpServerRequest &req) {
+QHttpServerResponse RankingRoutes::getLeaderboard(const QHttpServerRequest &req)
+{
     // Extract and validate JWT token
     QString authHeader = req.value("Authorization");
     if (authHeader.isEmpty()) {
@@ -48,10 +54,18 @@ QHttpServerResponse RankingRoutes::getLeaderboard(const QHttpServerRequest &req)
     QUrl requestUrl = req.url();
     QUrlQuery query(requestUrl);
 
-    QString timeframe = query.queryItemValue("timeframe", QUrl::FullyDecoded);
-    if (timeframe.isEmpty()) {
-        timeframe = "all"; // Default timeframe
-    }
+    // The frontend sends "period" (daily|weekly|monthly|all-time); "timeframe" kept for older clients
+    QString timeframe = query.queryItemValue("period", QUrl::FullyDecoded).toLower();
+    if (timeframe.isEmpty())
+        timeframe = query.queryItemValue("timeframe", QUrl::FullyDecoded).toLower();
+    if (timeframe == "daily" || timeframe == "day")
+        timeframe = "daily";
+    else if (timeframe == "week")
+        timeframe = "weekly";
+    else if (timeframe == "month")
+        timeframe = "monthly";
+    else if (timeframe != "weekly" && timeframe != "monthly")
+        timeframe = "all";
 
     int limit = query.queryItemValue("limit", QUrl::FullyDecoded).toInt();
     if (limit <= 0 || limit > 100) {
@@ -61,36 +75,45 @@ QHttpServerResponse RankingRoutes::getLeaderboard(const QHttpServerRequest &req)
     QSqlDatabase db = QSqlDatabase::database();
     QSqlQuery q(db);
 
-    // Calculate points based on timeframe
-    QString whereClause = "";
-    QString pointsCalculation = "xpPoints";
+    // Period points come from XP earned on problem attempts (timestamps stored in UTC)
+    auto xpSince = [](const char *modifier) {
+        return QString("(SELECT COALESCE(SUM(a.xpEarned), 0) FROM problem_attempts a "
+                       "WHERE a.userId = u.id AND datetime(a.timestamp) >= datetime('now', '%1'))")
+            .arg(QLatin1String(modifier));
+    };
+    const QString dailyPoints = xpSince("-1 days");
+    const QString weeklyPoints = xpSince("-7 days");
+    const QString monthlyPoints = xpSince("-30 days");
 
-    if (timeframe == "weekly") {
-        whereClause = "WHERE lastLoginDate >= datetime('now', '-7 days')";
-        pointsCalculation = "(SELECT COALESCE(SUM(xp_earned), 0) FROM user_activity_log WHERE user_id = u.id AND created_at >= datetime('now', '-7 days'))";
-    } else if (timeframe == "monthly") {
-        whereClause = "WHERE lastLoginDate >= datetime('now', '-30 days')";
-        pointsCalculation = "(SELECT COALESCE(SUM(xp_earned), 0) FROM user_activity_log WHERE user_id = u.id AND created_at >= datetime('now', '-30 days'))";
-    }
+    QString pointsCalculation = "u.xpPoints";
+    if (timeframe == "daily")
+        pointsCalculation = dailyPoints;
+    else if (timeframe == "weekly")
+        pointsCalculation = weeklyPoints;
+    else if (timeframe == "monthly")
+        pointsCalculation = monthlyPoints;
 
-    // Main leaderboard query
-    QString queryStr = QString(
-                           "SELECT u.id, u.username, u.coinBalance, u.level, u.xpPoints, u.totalProblemsCompleted, "
-                           "u.streak, u.joinDate, u.lastLoginDate, "
-                           "%1 as calculatedPoints, "
-                           "(SELECT COUNT(*) FROM user_activity_log WHERE user_id = u.id AND activity_type = 'forum_post') as forumContributions "
-                           "FROM users u "
-                           "%2 "
-                           "ORDER BY calculatedPoints DESC, u.totalProblemsCompleted DESC "
-                           "LIMIT ?"
-                           ).arg(pointsCalculation, whereClause);
+    QString queryStr = QString("SELECT u.id, u.username, u.coinBalance, u.level, u.xpPoints, "
+                               "u.totalProblemsCompleted, "
+                               "u.streak, u.joinDate, u.lastLoginDate, "
+                               "%1 AS calculatedPoints, "
+                               "%2 AS weeklyPoints, "
+                               "%3 AS monthlyPoints, "
+                               "((SELECT COUNT(*) FROM forum_posts fp WHERE fp.authorId = u.id) + "
+                               " (SELECT COUNT(*) FROM forum_comments fc WHERE fc.authorId = u.id)) "
+                               "AS forumContributions "
+                               "FROM users u "
+                               "ORDER BY calculatedPoints DESC, u.totalProblemsCompleted DESC, u.id ASC "
+                               "LIMIT ?")
+                           .arg(pointsCalculation, weeklyPoints, monthlyPoints);
 
     q.prepare(queryStr);
     q.addBindValue(limit);
 
     if (!q.exec()) {
         qDebug() << "Leaderboard query error:" << q.lastError().text();
-        return createCorsResponse("Database error", QHttpServerResponse::StatusCode::InternalServerError);
+        return createCorsResponse("Database error",
+                                  QHttpServerResponse::StatusCode::InternalServerError);
     }
 
     QJsonArray usersArray;
@@ -160,8 +183,10 @@ QHttpServerResponse RankingRoutes::getLeaderboard(const QHttpServerRequest &req)
         userObj["badge"] = badge;
         userObj["badgeColor"] = badgeColor;
         userObj["totalPoints"] = xpPoints;
-        userObj["weeklyPoints"] = (timeframe == "weekly") ? calculatedPoints : 0;
-        userObj["monthlyPoints"] = (timeframe == "monthly") ? calculatedPoints : 0;
+        // Daily view reuses weeklyPoints on the frontend, so expose the period score there
+        userObj["weeklyPoints"] = timeframe == "daily" ? calculatedPoints : q.value("weeklyPoints").toInt();
+        userObj["monthlyPoints"] = q.value("monthlyPoints").toInt();
+        userObj["periodPoints"] = calculatedPoints;
         userObj["problemsSolved"] = problemsSolved;
         userObj["forumContributions"] = forumContributions;
         userObj["streak"] = streak;
@@ -201,11 +226,12 @@ QHttpServerResponse RankingRoutes::getLeaderboard(const QHttpServerRequest &req)
     if (!usersArray.isEmpty()) {
         QJsonObject topUser = usersArray[0].toObject();
         topPerformerUsername = topUser["username"].toString();
-        topPerformerPoints = topUser["totalPoints"].toInt();
+        topPerformerPoints = topUser["periodPoints"].toInt();
     }
 
     // Weekly growth calculation (simplified)
-    statsQuery.exec("SELECT COUNT(*) as newUsers FROM users WHERE joinDate >= datetime('now', '-7 days')");
+    statsQuery.exec(
+        "SELECT COUNT(*) as newUsers FROM users WHERE joinDate >= datetime('now', '-7 days')");
     int newUsersThisWeek = 0;
     if (statsQuery.next()) {
         newUsersThisWeek = statsQuery.value("newUsers").toInt();
@@ -214,10 +240,10 @@ QHttpServerResponse RankingRoutes::getLeaderboard(const QHttpServerRequest &req)
 
     // If current user is not in top results, get their rank
     if (currentUserRank == 0 && currentUserId > 0) {
-        QString rankQuery = QString(
-                                "SELECT COUNT(*) + 1 as userRank FROM users u2 "
-                                "WHERE (%1) > (SELECT %1 FROM users WHERE id = ?)"
-                                ).arg(pointsCalculation);
+        // pointsCalculation references the alias "u"; each scope below defines its own "u"
+        QString rankQuery = QString("SELECT COUNT(*) + 1 AS userRank FROM users u "
+                                    "WHERE (%1) > (SELECT %1 FROM users u WHERE u.id = ?)")
+                                .arg(pointsCalculation);
 
         QSqlQuery userRankQuery(db);
         userRankQuery.prepare(rankQuery);
