@@ -1,0 +1,162 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * DELTA design tokens
+ * A single dark theme: ink background, raised graphite surfaces,
+ * a vermilion brand accent and a cool blue secondary accent.
+ * All colours are HSL triplets so Tailwind's opacity modifiers work.
+ */
+@layer base {
+  :root {
+    --background: 240 10% 4%;
+    --foreground: 240 10% 96%;
+
+    --card: 240 8% 7%;
+    --card-foreground: 240 10% 96%;
+    --popover: 240 8% 8%;
+    --popover-foreground: 240 10% 96%;
+
+    --primary: 8 92% 60%;
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 240 6% 13%;
+    --secondary-foreground: 240 10% 96%;
+
+    --muted: 240 6% 12%;
+    --muted-foreground: 240 5% 62%;
+
+    --accent: 240 6% 14%;
+    --accent-foreground: 240 10% 96%;
+
+    --info: 212 100% 62%;
+    --success: 152 62% 48%;
+    --warning: 40 96% 58%;
+    --destructive: 0 78% 58%;
+    --destructive-foreground: 0 0% 100%;
+
+    --border: 240 6% 15%;
+    --input: 240 6% 17%;
+    --ring: 8 92% 60%;
+
+    --chart-1: 8 92% 60%;
+    --chart-2: 212 100% 62%;
+    --chart-3: 152 62% 48%;
+    --chart-4: 40 96% 58%;
+    --chart-5: 268 80% 68%;
+
+    --radius: 0.85rem;
+
+    /* Legacy aliases still referenced by calendar colour logic */
+    --accent-red: hsl(var(--primary));
+    --accent-blue: hsl(var(--info));
+
+    --sidebar-background: 240 10% 5%;
+    --sidebar-foreground: 240 6% 80%;
+    --sidebar-primary: 8 92% 60%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-accent: 240 6% 11%;
+    --sidebar-accent-foreground: 240 10% 96%;
+    --sidebar-border: 240 6% 13%;
+    --sidebar-ring: 8 92% 60%;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html {
+    color-scheme: dark;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: "cv11", "ss01";
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    @apply font-display tracking-tight;
+  }
+
+  ::selection {
+    background: hsl(var(--primary) / 0.35);
+  }
+
+  /* Thin, unobtrusive scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--border)) transparent;
+  }
+}
+
+@layer components {
+  /* Graph-paper backdrop used on marketing / auth surfaces */
+  .bg-grid {
+    background-image:
+      linear-gradient(to right, hsl(var(--foreground) / 0.045) 1px, transparent 1px),
+      linear-gradient(to bottom, hsl(var(--foreground) / 0.045) 1px, transparent 1px);
+    background-size: 32px 32px;
+  }
+
+  .bg-grid-fade {
+    mask-image: radial-gradient(ellipse at center, black 30%, transparent 75%);
+  }
+
+  /* Soft brand glow */
+  .glow {
+    background: radial-gradient(
+      600px circle at 50% 0%,
+      hsl(var(--primary) / 0.18),
+      transparent 60%
+    );
+  }
+
+  .text-gradient {
+    @apply bg-clip-text text-transparent;
+    background-image: linear-gradient(100deg, hsl(var(--foreground)) 30%, hsl(var(--primary)) 100%);
+  }
+
+  /* Page header used by every app screen */
+  .page-title {
+    @apply font-display text-2xl font-semibold tracking-tight sm:text-3xl;
+  }
+
+  .page-subtitle {
+    @apply mt-1 text-sm text-muted-foreground sm:text-base;
+  }
+}
+
+@layer utilities {
+  .text-balance {
+    text-wrap: balance;
+  }
+
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@keyframes fadeInUp {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.animate-fadeInUp {
+  animation: fadeInUp 0.6s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fadeInUp {
+    animation: none;
+  }
+}
