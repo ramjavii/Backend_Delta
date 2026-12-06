@@ -45,29 +45,52 @@ QHttpServerResponse AuthRoutes::registerUser(const QHttpServerRequest &req) {
     QString username = json["username"].toString();
     QString email = json["email"].toString();
     QString password = json["password"].toString();
-    QString role = json["role"].toString();
+    // Only self-service roles are accepted; anything else (e.g. "admin") is rejected.
+    QString role = json["role"].toString().trimmed().toLower();
+    if (role.isEmpty())
+        role = "student";
+    if (role != "student" && role != "teacher") {
+        return createCorsResponse("Invalid role", QHttpServerResponse::StatusCode::BadRequest);
+    }
+    username = username.trimmed();
+    email = email.trimmed().toLower();
     QDateTime time = QDateTime::currentDateTimeUtc();
 
     if (username.isEmpty() || password.isEmpty() || email.isEmpty()) {
         return createCorsResponse("Username, email and password required", QHttpServerResponse::StatusCode::BadRequest);
     }
 
+    // Validar formato del email
+    if (!isValidEmail(email)) {
+        return createCorsResponse("Invalid email format", QHttpServerResponse::StatusCode::BadRequest);
+    }
+
+    if (password.length() < 6) {
+        return createCorsResponse("Password must be at least 6 characters", QHttpServerResponse::StatusCode::BadRequest);
+    }
+
+    // Generar salt y hash de la contraseña
+    QString salt = generateSalt();
+    QString hashedPassword = hashPassword(password, salt);
+
     QSqlDatabase db = QSqlDatabase::database();
     QSqlQuery q(db);
 
-    q.prepare("INSERT INTO users (username, email, password, role, coinBalance, xpPoints, level, streak, totalProblemsCompleted, lastLoginDate, joinDate) "
-              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-    q.addBindValue(username);
-    q.addBindValue(email);
-    q.addBindValue(password);
-    q.addBindValue(role);
-    q.addBindValue(500);
-    q.addBindValue(0);
-    q.addBindValue(1);
-    q.addBindValue(0);
-    q.addBindValue(0);
-    q.addBindValue(time);
-    q.addBindValue(time);
+    // CORREGIDO: Agregar 'salt' en la lista de columnas (12 columnas, 12 placeholders)
+    q.prepare("INSERT INTO users (username, email, password, salt, role, coinBalance, xpPoints, level, streak, totalProblemsCompleted, lastLoginDate, joinDate) "
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    q.addBindValue(username);           // 1
+    q.addBindValue(email);              // 2
+    q.addBindValue(hashedPassword);     // 3
+    q.addBindValue(salt);               // 4 - NUEVO
+    q.addBindValue(role);               // 5
+    q.addBindValue(500);                // 6
+    q.addBindValue(0);                  // 7
+    q.addBindValue(1);                  // 8
+    q.addBindValue(0);                  // 9
+    q.addBindValue(0);                  // 10
+    q.addBindValue(time);               // 11
+    q.addBindValue(time);               // 12
 
     if (!q.exec()) {
         qDebug() << "Insert error:" << q.lastError().text();
@@ -86,9 +109,8 @@ QHttpServerResponse AuthRoutes::registerUser(const QHttpServerRequest &req) {
 
 QHttpServerResponse AuthRoutes::login(const QHttpServerRequest &req) {
     auto json = QJsonDocument::fromJson(req.body()).object();
-    QString email = json["email"].toString();
+    QString email = json["email"].toString().trimmed().toLower();
     QString password = json["password"].toString();
-    qDebug() << "authorization:" << email << " " << password;
 
     if (email.isEmpty() || password.isEmpty()) {
         return createCorsResponse("Email and password required", QHttpServerResponse::StatusCode::BadRequest);
@@ -97,10 +119,10 @@ QHttpServerResponse AuthRoutes::login(const QHttpServerRequest &req) {
     QSqlDatabase db = QSqlDatabase::database();
     QSqlQuery q(db);
 
-    q.prepare("SELECT id, username, email, role, coinBalance, xpPoints, level, streak, totalProblemsCompleted, lastLoginDate, joinDate "
-              "FROM users WHERE email = ? AND password = ?");
+    // CORREGIDO: Agregar 'salt' en el SELECT
+    q.prepare("SELECT id, username, email, password, salt, role, coinBalance, xpPoints, level, streak, totalProblemsCompleted, lastLoginDate, joinDate "
+              "FROM users WHERE lower(email) = ?");
     q.addBindValue(email);
-    q.addBindValue(password);
 
     if (!q.exec()) {
         qDebug() << "Query error:" << q.lastError().text();
@@ -108,7 +130,30 @@ QHttpServerResponse AuthRoutes::login(const QHttpServerRequest &req) {
     }
 
     if (q.next()) {
+        QString storedHash = q.value("password").toString();
+        QString salt = q.value("salt").toString();
+
+        // Verificar la contraseña
+        if (!verifyPassword(password, storedHash, salt)) {
+            QJsonObject errorJson;
+            errorJson["message"] = "Invalid credentials";
+            errorJson["success"] = false;
+            return createCorsResponse(errorJson, QHttpServerResponse::StatusCode::Unauthorized);
+        }
+
         int userId = q.value("id").toInt();
+
+        // Transparently upgrade legacy SHA-256 hashes to PBKDF2 on successful login
+        if (isLegacyHash(storedHash)) {
+            const QString newSalt = generateSalt();
+            QSqlQuery upgrade(db);
+            upgrade.prepare("UPDATE users SET password = ?, salt = ? WHERE id = ?");
+            upgrade.addBindValue(hashPassword(password, newSalt));
+            upgrade.addBindValue(newSalt);
+            upgrade.addBindValue(userId);
+            if (!upgrade.exec())
+                qWarning() << "Password hash upgrade failed:" << upgrade.lastError().text();
+        }
         QString username = q.value("username").toString();
         QString userEmail = q.value("email").toString();
         QString role = q.value("role").toString();
@@ -120,18 +165,12 @@ QHttpServerResponse AuthRoutes::login(const QHttpServerRequest &req) {
         QDateTime previousLastLogin = q.value("lastLoginDate").toDateTime();
         QDateTime joinDate = q.value("joinDate").toDateTime();
 
-        qDebug() << "Previous last login:" << previousLastLogin.toString();
-
+        // Actualizar última fecha de login
         QSqlQuery updateQuery(db);
         updateQuery.prepare("UPDATE users SET lastLoginDate = ? WHERE id = ?");
-        updateQuery.addBindValue(QDateTime::currentDateTime());
+        updateQuery.addBindValue(QDateTime::currentDateTimeUtc());
         updateQuery.addBindValue(userId);
-
-        if (!updateQuery.exec()) {
-            qDebug() << "Update query error:" << updateQuery.lastError().text();
-        } else {
-            qDebug() << "Last login date updated successfully for user:" << userId;
-        }
+        updateQuery.exec();
 
         QString token = jwt_helper::generateJWT(userId, userEmail, role);
 
@@ -150,6 +189,7 @@ QHttpServerResponse AuthRoutes::login(const QHttpServerRequest &req) {
         userData["streak"] = streak;
         userData["totalProblemsCompleted"] = totalProblemsCompleted;
         userData["previousLastLogin"] = previousLastLogin.toString(Qt::ISODate);
+        userData["lastActive"] = previousLastLogin.toString(Qt::ISODate);
         userData["joinDate"] = joinDate.toString(Qt::ISODate);
 
         responseJson["user"] = userData;
@@ -172,30 +212,15 @@ QHttpServerResponse AuthRoutes::logout(const QHttpServerRequest &req) {
 }
 
 QHttpServerResponse AuthRoutes::getCurrentUser(const QHttpServerRequest &req) {
-    QString authHeader = req.value("Authorization");
-    if (authHeader.isEmpty()) {
-        authHeader = req.value("authorization");
+    const QJsonObject authorize = jwt_helper::authenticate(req);
+    if (authorize.isEmpty()) {
+        return createCorsResponse("Invalid or expired token", QHttpServerResponse::StatusCode::Unauthorized);
     }
-
-    QString token;
-
-    if (authHeader.startsWith("Bearer ")) {
-        token = authHeader.mid(7);
-    } else {
-        token = req.value("token");
-    }
-
-    if (token.isEmpty()) {
-        return createCorsResponse("Token required", QHttpServerResponse::StatusCode::BadRequest);
-    }
-
-    QJsonObject authorize = jwt_helper::validateJWT(token);
-    qDebug() << "authorization:" << authorize;
-    int userId = authorize.value("userId").toInt();
+    const int userId = authorize.value("userId").toInt();
 
     QSqlDatabase db = QSqlDatabase::database();
     QSqlQuery q(db);
-    q.prepare("SELECT id, username, email, role, coinBalance, xpPoints, level, streak, totalProblemsCompleted, lastLoginDate FROM users WHERE id = ?");
+    q.prepare("SELECT id, username, email, role, coinBalance, xpPoints, level, streak, totalProblemsCompleted, lastLoginDate, joinDate FROM users WHERE id = ?");
     q.addBindValue(userId);
 
     if (!q.exec()) {
@@ -215,8 +240,10 @@ QHttpServerResponse AuthRoutes::getCurrentUser(const QHttpServerRequest &req) {
         responseJson["streak"] = q.value("streak").toInt();
         responseJson["totalProblemsCompleted"] = q.value("totalProblemsCompleted").toInt();
         responseJson["lastActive"] = q.value("lastLoginDate").toDateTime().toString(Qt::ISODate);
+        responseJson["joinDate"] = q.value("joinDate").toDateTime().toString(Qt::ISODate);
         return createCorsResponse(responseJson, QHttpServerResponse::StatusCode::Ok);
     } else {
-        return createCorsResponse("User not found", QHttpServerResponse::StatusCode::NotFound);
+        // Token is valid but the account no longer exists
+        return createCorsResponse("User not found", QHttpServerResponse::StatusCode::Unauthorized);
     }
 }

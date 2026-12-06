@@ -1,20 +1,9 @@
 #include "problems_routes.h"
 
+#include <QUrl>
+
 void ProblemsRoutes::setupRoutes(QHttpServer *server)
 {
-    // GET /problems/difficulty/{Difficulty}/{topic}
-    server->route("/problems/difficulty/undefined/undefined",
-                  QHttpServerRequest::Method::Options,
-                  [](const QString &difficulty, const QString &topic, const QHttpServerRequest &req) {
-                      Q_UNUSED(req)
-                      return createCorsResponse("", QHttpServerResponse::StatusCode::Ok);
-                  });
-    // GET /problems - get all problems
-    server->route("/problems/difficulty/undefined/undefined",
-                  QHttpServerRequest::Method::Get,
-                  [](const QHttpServerRequest &req) {
-                      return ProblemsRoutes::getAllProblems(req);
-                  });
     // GET /problems/difficulty/{Difficulty}/{topic}
     server->route("/problems/difficulty/<arg>/<arg>",
                   QHttpServerRequest::Method::Options,
@@ -86,14 +75,14 @@ void ProblemsRoutes::setupRoutes(QHttpServer *server)
                       Q_UNUSED(req)
                       return createCorsResponse("", QHttpServerResponse::StatusCode::Ok);
                   });
-    server->route("/problems",
-                  QHttpServerRequest::Method::Post,
-                  [](const QHttpServerRequest &req) {
-                      return ProblemsRoutes::createProblem(req);
-                  });
+    server->route("/problems", QHttpServerRequest::Method::Post, [](const QHttpServerRequest &req) {
+        return ProblemsRoutes::createProblem(req);
+    });
 }
 
-QHttpServerResponse ProblemsRoutes::getProblems(const QString &difficulty, const QString &topic, const QHttpServerRequest &request)
+QHttpServerResponse ProblemsRoutes::getProblems(const QString &difficulty,
+                                                const QString &topic,
+                                                const QHttpServerRequest &request)
 {
     QString authHeader = request.value("Authorization");
     if (authHeader.isEmpty()) {
@@ -119,14 +108,21 @@ QHttpServerResponse ProblemsRoutes::getProblems(const QString &difficulty, const
     QSqlQuery q(db);
     q.prepare("SELECT id, title, description, difficulty, topic, pointValue, xpValue, "
               "estimatedTime, tags, concepts, type, timeLimit, createdAt "
-              "FROM problems WHERE difficulty = ? AND topic = ?");
-    q.addBindValue(difficulty);
-    q.addBindValue(topic);
+              "FROM problems "
+              "WHERE (:d = '' OR lower(difficulty) = :d) AND (:t = '' OR lower(topic) = :t) "
+              "ORDER BY id");
+    // "all" / "undefined" / empty act as wildcards
+    auto normalize = [](const QString &v) {
+        const QString s = QUrl::fromPercentEncoding(v.toUtf8()).trimmed().toLower();
+        return (s == "all" || s == "undefined" || s == "null") ? QString("") : s;
+    };
+    q.bindValue(":d", normalize(difficulty));
+    q.bindValue(":t", normalize(topic));
 
     if (!q.exec()) {
         qDebug() << "Query error:" << q.lastError().text();
         return createCorsResponse("Database error",
-                                                 QHttpServerResponse::StatusCode::InternalServerError);
+                                  QHttpServerResponse::StatusCode::InternalServerError);
     }
 
     QJsonArray problemsArr;
@@ -169,8 +165,7 @@ QHttpServerResponse ProblemsRoutes::getProblems(const QString &difficulty, const
         problemsArr.append(problemJson);
     }
 
-    QJsonDocument responseJson(problemsArr);
-    return createCorsResponse(responseJson.toJson(), QHttpServerResponse::StatusCode::Ok);
+    return createCorsResponse(problemsArr, QHttpServerResponse::StatusCode::Ok);
 }
 
 QHttpServerResponse ProblemsRoutes::getProblem(const QHttpServerRequest &request, const QString &id)
@@ -205,7 +200,7 @@ QHttpServerResponse ProblemsRoutes::getProblem(const QHttpServerRequest &request
     if (!q.exec()) {
         qDebug() << "Query error:" << q.lastError().text();
         return createCorsResponse("Database error",
-                                                 QHttpServerResponse::StatusCode::InternalServerError);
+                                  QHttpServerResponse::StatusCode::InternalServerError);
     }
 
     if (!q.next()) {
@@ -253,7 +248,8 @@ QHttpServerResponse ProblemsRoutes::getProblem(const QHttpServerRequest &request
 }
 
 // In your problems_routes.cpp file
-QHttpServerResponse ProblemsRoutes::submitProblem(const QHttpServerRequest &request, const QString &id)
+QHttpServerResponse ProblemsRoutes::submitProblem(const QHttpServerRequest &request,
+                                                  const QString &id)
 {
     // Authorization code
     QString authHeader = request.value("Authorization");
@@ -293,13 +289,15 @@ QHttpServerResponse ProblemsRoutes::submitProblem(const QHttpServerRequest &requ
     // Start transaction for data consistency
     if (!db.transaction()) {
         qDebug() << "Failed to start transaction:" << db.lastError().text();
-        return createCorsResponse("Database error", QHttpServerResponse::StatusCode::InternalServerError);
+        return createCorsResponse("Database error",
+                                  QHttpServerResponse::StatusCode::InternalServerError);
     }
 
     // Get problem details first
     QSqlQuery problemQuery(db);
-    problemQuery.prepare("SELECT title, difficulty, xpValue, pointValue, correctAnswer, explanation, topic "
-                         "FROM problems WHERE id = ?");
+    problemQuery.prepare(
+        "SELECT title, difficulty, xpValue, pointValue, correctAnswer, explanation, topic "
+        "FROM problems WHERE id = ?");
     problemQuery.addBindValue(id.toInt());
 
     if (!problemQuery.exec() || !problemQuery.next()) {
@@ -310,9 +308,19 @@ QHttpServerResponse ProblemsRoutes::submitProblem(const QHttpServerRequest &requ
     QString correctAnswer = problemQuery.value("correctAnswer").toString();
     bool isCorrect = (answer.trimmed().toLower() == correctAnswer.trimmed().toLower());
 
-    int xpEarned = isCorrect ? problemQuery.value("xpValue").toInt() : 0;
-    int coinsEarned = isCorrect ? problemQuery.value("pointValue").toInt() : 0;
-    int pointsEarned = isCorrect ? problemQuery.value("pointValue").toInt() : 0;
+    // Rewards are granted only for the first correct solve of a problem
+    bool alreadySolved = false;
+    {
+        QSqlQuery solvedQuery(db);
+        solvedQuery.prepare("SELECT 1 FROM problem_attempts WHERE userId = ? AND problemId = ? AND correct = 1 LIMIT 1");
+        solvedQuery.addBindValue(userId);
+        solvedQuery.addBindValue(id.toInt());
+        alreadySolved = solvedQuery.exec() && solvedQuery.next();
+    }
+    const bool rewarded = isCorrect && !alreadySolved;
+    int xpEarned = rewarded ? problemQuery.value("xpValue").toInt() : 0;
+    int coinsEarned = rewarded ? problemQuery.value("pointValue").toInt() : 0;
+    int pointsEarned = rewarded ? problemQuery.value("pointValue").toInt() : 0;
 
     // Record the attempt
     QSqlQuery attemptQuery(db);
@@ -325,7 +333,7 @@ QHttpServerResponse ProblemsRoutes::submitProblem(const QHttpServerRequest &requ
     attemptQuery.addBindValue(isCorrect);
     attemptQuery.addBindValue(xpEarned);
     attemptQuery.addBindValue(coinsEarned);
-    attemptQuery.addBindValue(QDateTime::currentDateTime().toString(Qt::ISODate));
+    attemptQuery.addBindValue(QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
 
     if (!attemptQuery.exec()) {
         qDebug() << "Insert attempt error:" << attemptQuery.lastError().text();
@@ -336,10 +344,11 @@ QHttpServerResponse ProblemsRoutes::submitProblem(const QHttpServerRequest &requ
 
     // Update user stats if correct (matching your column names)
     int newLevel = 0;
-    if (isCorrect) {
+    if (rewarded) {
         QSqlQuery updateUserQuery(db);
-        updateUserQuery.prepare("UPDATE users SET xpPoints = xpPoints + ?, coinBalance = coinBalance + ?, "
-                                "totalProblemsCompleted = totalProblemsCompleted + 1 WHERE id = ?");
+        updateUserQuery.prepare(
+            "UPDATE users SET xpPoints = xpPoints + ?, coinBalance = coinBalance + ?, "
+            "totalProblemsCompleted = totalProblemsCompleted + 1 WHERE id = ?");
         updateUserQuery.addBindValue(xpEarned);
         updateUserQuery.addBindValue(coinsEarned);
         updateUserQuery.addBindValue(userId);
@@ -374,15 +383,17 @@ QHttpServerResponse ProblemsRoutes::submitProblem(const QHttpServerRequest &requ
     if (!db.commit()) {
         qDebug() << "Failed to commit transaction:" << db.lastError().text();
         db.rollback();
-        return createCorsResponse("Database error", QHttpServerResponse::StatusCode::InternalServerError);
+        return createCorsResponse("Database error",
+                                  QHttpServerResponse::StatusCode::InternalServerError);
     }
 
     // Check for achievements (simplified example)
     QJsonArray achievements;
     if (isCorrect) {
         QSqlQuery achievementQuery(db);
-        achievementQuery.prepare("SELECT COUNT(*) FROM problem_attempts WHERE userId = ? AND correct = 1 "
-                                 "AND problemId IN (SELECT id FROM problems WHERE topic = ?)");
+        achievementQuery.prepare(
+            "SELECT COUNT(*) FROM problem_attempts WHERE userId = ? AND correct = 1 "
+            "AND problemId IN (SELECT id FROM problems WHERE topic = ?)");
         achievementQuery.addBindValue(userId);
         QString topic = problemQuery.value("topic").toString();
         achievementQuery.addBindValue(topic);
@@ -413,7 +424,10 @@ QHttpServerResponse ProblemsRoutes::submitProblem(const QHttpServerRequest &requ
     QJsonObject responseJson;
     responseJson["success"] = true;
     responseJson["correct"] = isCorrect;
-    responseJson["message"] = isCorrect ? "Correct! Well done." : "Incorrect. Try again!";
+    responseJson["message"] = !isCorrect      ? "Incorrect. Try again!"
+                              : alreadySolved ? "Correct! (Already solved - no extra rewards.)"
+                                              : "Correct! Well done.";
+    responseJson["alreadySolved"] = alreadySolved;
     responseJson["xpEarned"] = xpEarned;
     responseJson["coinsEarned"] = coinsEarned;
     responseJson["pointsEarned"] = pointsEarned;
@@ -425,7 +439,8 @@ QHttpServerResponse ProblemsRoutes::submitProblem(const QHttpServerRequest &requ
     return createCorsResponse(responseJson, QHttpServerResponse::StatusCode::Ok);
 }
 
-QHttpServerResponse ProblemsRoutes::getProblemAttempts(const QHttpServerRequest &request, const QString &problemId)
+QHttpServerResponse ProblemsRoutes::getProblemAttempts(const QHttpServerRequest &request,
+                                                       const QString &problemId)
 {
     QString authHeader = request.value("Authorization");
     if (authHeader.isEmpty()) {
@@ -463,7 +478,7 @@ QHttpServerResponse ProblemsRoutes::getProblemAttempts(const QHttpServerRequest 
     if (!q.exec()) {
         qDebug() << "Query error:" << q.lastError().text();
         return createCorsResponse("Database error",
-                                                 QHttpServerResponse::StatusCode::InternalServerError);
+                                  QHttpServerResponse::StatusCode::InternalServerError);
     }
 
     QJsonArray attemptsArr;
@@ -482,11 +497,11 @@ QHttpServerResponse ProblemsRoutes::getProblemAttempts(const QHttpServerRequest 
         attemptsArr.append(attemptJson);
     }
 
-    QJsonDocument responseJson(attemptsArr);
-    return createCorsResponse(responseJson.toJson(), QHttpServerResponse::StatusCode::Ok);
+    return createCorsResponse(attemptsArr, QHttpServerResponse::StatusCode::Ok);
 }
 
-QHttpServerResponse ProblemsRoutes::getRecommendations(const QHttpServerRequest &request, const QString &targetUserId)
+QHttpServerResponse ProblemsRoutes::getRecommendations(const QHttpServerRequest &request,
+                                                       const QString &targetUserId)
 {
     QString authHeader = request.value("Authorization");
     if (authHeader.isEmpty()) {
@@ -511,18 +526,19 @@ QHttpServerResponse ProblemsRoutes::getRecommendations(const QHttpServerRequest 
     // Simple recommendation logic: get problems not yet attempted by the user
     QSqlDatabase db = QSqlDatabase::database();
     QSqlQuery q(db);
-    q.prepare("SELECT p.id, p.title, p.difficulty, p.topic, p.pointValue, p.xpValue, p.estimatedTime "
-              "FROM problems p "
-              "LEFT JOIN problem_attempts pa ON p.id = pa.problemId AND pa.userId = ? "
-              "WHERE pa.id IS NULL "
-              "ORDER BY p.difficulty, p.xpValue DESC "
-              "LIMIT 10");
+    q.prepare(
+        "SELECT p.id, p.title, p.difficulty, p.topic, p.pointValue, p.xpValue, p.estimatedTime "
+        "FROM problems p "
+        "LEFT JOIN problem_attempts pa ON p.id = pa.problemId AND pa.userId = ? "
+        "WHERE pa.id IS NULL "
+        "ORDER BY p.difficulty, p.xpValue DESC "
+        "LIMIT 10");
     q.addBindValue(targetUserId);
 
     if (!q.exec()) {
         qDebug() << "Query error:" << q.lastError().text();
         return createCorsResponse("Database error",
-                                                 QHttpServerResponse::StatusCode::InternalServerError);
+                                  QHttpServerResponse::StatusCode::InternalServerError);
     }
 
     QJsonArray recommendationsArr;
@@ -539,8 +555,7 @@ QHttpServerResponse ProblemsRoutes::getRecommendations(const QHttpServerRequest 
         recommendationsArr.append(recommendationJson);
     }
 
-    QJsonDocument responseJson(recommendationsArr);
-    return createCorsResponse(responseJson.toJson(), QHttpServerResponse::StatusCode::Ok);
+    return createCorsResponse(recommendationsArr, QHttpServerResponse::StatusCode::Ok);
 }
 
 QHttpServerResponse ProblemsRoutes::createProblem(const QHttpServerRequest &request)
@@ -567,18 +582,25 @@ QHttpServerResponse ProblemsRoutes::createProblem(const QHttpServerRequest &requ
         return createCorsResponse("Invalid token", QHttpServerResponse::StatusCode::Unauthorized);
     }
 
+    if (!jwt_helper::isStaff(authorize)) {
+        return createCorsResponse("Only teachers can create problems",
+                                  QHttpServerResponse::StatusCode::Forbidden);
+    }
+
     int userId = authorize.value("userId").toInt();
 
     // Parse and validate input JSON
     QJsonDocument jsonDoc = QJsonDocument::fromJson(request.body());
     if (jsonDoc.isNull() || !jsonDoc.isObject()) {
-        return createCorsResponse("Invalid JSON format", QHttpServerResponse::StatusCode::BadRequest);
+        return createCorsResponse("Invalid JSON format",
+                                  QHttpServerResponse::StatusCode::BadRequest);
     }
 
     QJsonObject json = jsonDoc.object();
 
     // Required fields validation
-    QStringList requiredFields = {"title", "description", "difficulty", "topic", "correctAnswer", "type"};
+    QStringList requiredFields
+        = {"title", "description", "difficulty", "topic", "correctAnswer", "type"};
     for (const QString &field : requiredFields) {
         if (!json.contains(field) || json[field].toString().trimmed().isEmpty()) {
             return createCorsResponse(QString("Field '%1' is required").arg(field),
@@ -604,16 +626,19 @@ QHttpServerResponse ProblemsRoutes::createProblem(const QHttpServerRequest &requ
     // Validate type
     QStringList validTypes = {"multiple_choice", "short_answer", "essay", "code", "true_false"};
     if (!validTypes.contains(type)) {
-        return createCorsResponse("Invalid type. Must be: multiple_choice, short_answer, essay, code, or true_false",
-                                  QHttpServerResponse::StatusCode::BadRequest);
+        return createCorsResponse(
+            "Invalid type. Must be: multiple_choice, short_answer, essay, code, or true_false",
+            QHttpServerResponse::StatusCode::BadRequest);
     }
 
     // Optional fields with defaults
     int pointValue = json.contains("pointValue") ? json["pointValue"].toInt() : 10;
     int xpValue = json.contains("xpValue") ? json["xpValue"].toInt() : 5;
-    int estimatedTime = json.contains("estimatedTime") ? json["estimatedTime"].toInt() : 5; // minutes
+    int estimatedTime = json.contains("estimatedTime") ? json["estimatedTime"].toInt()
+                                                       : 5;                      // minutes
     int timeLimit = json.contains("timeLimit") ? json["timeLimit"].toInt() : 30; // minutes
-    QString explanation = json.contains("explanation") ? json["explanation"].toString().trimmed() : "";
+    QString explanation = json.contains("explanation") ? json["explanation"].toString().trimmed()
+                                                       : "";
 
     // Validate numeric values
     if (pointValue < 1 || pointValue > 1000) {
@@ -674,10 +699,11 @@ QHttpServerResponse ProblemsRoutes::createProblem(const QHttpServerRequest &requ
     QSqlQuery insertQuery(db);
 
     // SIMPLIFIED INSERT - only include fields that definitely exist
-    insertQuery.prepare("INSERT INTO problems (title, description, difficulty, topic, pointValue, "
-                        "xpValue, explanation, estimatedTime, tags, concepts, type, timeLimit, correctAnswer, "
-                        "createdAt) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    insertQuery.prepare(
+        "INSERT INTO problems (title, description, difficulty, topic, pointValue, "
+        "xpValue, explanation, estimatedTime, tags, concepts, type, timeLimit, correctAnswer, "
+        "createdAt) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
 
     insertQuery.addBindValue(title);
     insertQuery.addBindValue(description);
@@ -823,6 +849,8 @@ QHttpServerResponse ProblemsRoutes::getAllProblems(const QHttpServerRequest &req
         problemsArr.append(problemJson);
     }
 
-    QJsonDocument responseJson(problemsArr);
-    return createCorsResponse(responseJson.toJson(), QHttpServerResponse::StatusCode::Ok);
+    return createCorsResponse(problemsArr, QHttpServerResponse::StatusCode::Ok);
 }
+
+
+
